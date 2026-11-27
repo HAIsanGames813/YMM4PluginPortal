@@ -20,23 +20,23 @@ export function parseDateToTime(dateStr?: string | null): number | null {
  * 4. それでも取得できなかったものは null（日付がある最古のアイテムの末尾に配置）
  */
 export function getPluginUpdatedEffectiveTime(plugin: YMM4Plugin): number | null {
-  // 1. GitHub組: DLリンク（GitHub Releases / extraGhData）の日付と時間を優先
+  // 1. plugin.updatedAt を最優先（YAML/APIで明示的に設定された更新日が最も信頼できる）
+  const updatedTime = parseDateToTime(plugin.updatedAt);
+  if (updatedTime !== null) return updatedTime;
+
+  // 2. GitHub Release日時（extraGhData）– updatedAtがない場合のフォールバック
   if (plugin.extraGhData) {
     const dlDateTime = plugin.extraGhData.published_at || plugin.extraGhData.created_at || plugin.extraGhData.updated_at;
     const dlTime = parseDateToTime(dlDateTime);
     if (dlTime !== null) return dlTime;
   }
 
-  // 2. plugin.updatedAt
-  const updatedTime = parseDateToTime(plugin.updatedAt);
-  if (updatedTime !== null) return updatedTime;
-
-  // 3. それ以外（BOOTH等の更新日取得が難しい組）は公開日（publishedAt / createdAt）で組み込む
+  // 3. 公開日（publishedAt / createdAt）で代替
   const pubDate = plugin.publishedAt || plugin.createdAt;
   const publishedTime = parseDateToTime(pubDate);
   if (publishedTime !== null) return publishedTime;
 
-  // 4. それでも取得できなかったやつはnull（一番古いやつのあとに配置）
+  // 4. 日付なし → 末尾に配置
   return null;
 }
 
