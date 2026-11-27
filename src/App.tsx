@@ -155,8 +155,21 @@ async function fetchDirectYmm4PluginsProgressive(
 ): Promise<YMM4Plugin[]> {
   let yamlRawData: any = null;
   let githubList: any[] = [];
+  let yamlDone = false;
+  let ghDone = false;
 
-  const emit = () => {
+  // 両方揃ってからemit（updatedAtが正しく入るようにするため）
+  // 片方がタイムアウト・失敗した場合は揃った分でemit
+  const tryEmitWhenBothReady = () => {
+    if (!yamlDone || !ghDone) return; // まだ両方来ていない
+    const built = buildManjuPlugins(yamlRawData, githubList);
+    if (built.length > 0 && onPartial) {
+      onPartial(built);
+    }
+  };
+
+  // 片方だけ来た場合の緊急emit（もう片方がタイムアウトしたとき）
+  const emitPartial = () => {
     const built = buildManjuPlugins(yamlRawData, githubList);
     if (built.length > 0 && onPartial) {
       onPartial(built);
@@ -173,12 +186,16 @@ async function fetchDirectYmm4PluginsProgressive(
       const text = await ymlRes.text();
       try {
         yamlRawData = yaml.parse(text);
-        emit();
       } catch (e) {
         console.error('YAML parse error:', e);
       }
     }
-  }).catch(() => {});
+    yamlDone = true;
+    tryEmitWhenBothReady();
+  }).catch(() => {
+    yamlDone = true;
+    tryEmitWhenBothReady();
+  });
 
   const ghPromise = fetchViaCorsProxies('https://manjubox.net/api/ymm4plugins/github/list', {
     timeoutMs: 8000,
@@ -190,15 +207,28 @@ async function fetchDirectYmm4PluginsProgressive(
         const parsed = await ghListRes.json();
         if (Array.isArray(parsed)) {
           githubList = parsed;
-          emit();
         }
       } catch (e) {
         console.error('GitHub list JSON parse error:', e);
       }
     }
-  }).catch(() => {});
+    ghDone = true;
+    tryEmitWhenBothReady();
+  }).catch(() => {
+    ghDone = true;
+    tryEmitWhenBothReady();
+  });
 
-  await Promise.all([ymlPromise, ghPromise]);
+  // 5秒後にどちらかしか来ていなくても緊急emit（UX担保）
+  const fallbackTimer = new Promise<void>((resolve) => setTimeout(() => {
+    if (!yamlDone || !ghDone) {
+      emitPartial(); // 揃っていない分だけでも表示
+    }
+    resolve();
+  }, 5000));
+
+  await Promise.race([Promise.all([ymlPromise, ghPromise]), fallbackTimer]);
+  await Promise.all([ymlPromise, ghPromise]); // 残りを待つ（バックグラウンド）
   return buildManjuPlugins(yamlRawData, githubList);
 }
 
