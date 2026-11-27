@@ -1,3 +1,5 @@
+import { fetchViaCorsProxies, fetchWithTimeout } from './fetchWithFallback';
+
 export interface BoothDetails {
   author?: string;
   title?: string;
@@ -11,7 +13,7 @@ export async function fetchBoothDetails(boothUrl: string): Promise<BoothDetails 
 
   // 1. Try server endpoint first
   try {
-    const apiRes = await fetch(`/api/ymm4/booth-detail?url=${encodeURIComponent(boothUrl)}`);
+    const apiRes = await fetchWithTimeout(`/api/ymm4/booth-detail?url=${encodeURIComponent(boothUrl)}`, {}, 6000);
     if (apiRes.ok) {
       const data = await apiRes.json();
       if (data && data.success) {
@@ -28,23 +30,21 @@ export async function fetchBoothDetails(boothUrl: string): Promise<BoothDetails 
     console.warn('Failed to fetch BOOTH details via backend API:', err);
   }
 
-  // 2. Client-side CORS Proxy Fallback
+  // 2. Client-side CORS Proxy Fallback (race proxies with HTML validation)
   try {
-    const proxies = [
-      `https://api.allorigins.win/raw?url=${encodeURIComponent(boothUrl)}`,
-      `https://corsproxy.io/?${encodeURIComponent(boothUrl)}`
-    ];
+    const res = await fetchViaCorsProxies(boothUrl, {
+      timeoutMs: 7000,
+      skipDirect: true,
+      raceProxies: true,
+      validate: async (r) => {
+        const html = await r.text();
+        return Boolean(html && (html.includes('booth.pm') || html.includes('item-description') || html.includes('shop-name')));
+      }
+    });
 
-    for (const proxyUrl of proxies) {
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 6000);
-        const res = await fetch(proxyUrl, { signal: controller.signal });
-        clearTimeout(timeout);
-
-        if (res.ok) {
-          const html = await res.text();
-          if (html && (html.includes('booth.pm') || html.includes('item-description') || html.includes('shop-name'))) {
+    if (res) {
+      const html = await res.text();
+      if (html && (html.includes('booth.pm') || html.includes('item-description') || html.includes('shop-name'))) {
             const parser = new DOMParser();
             const doc = parser.parseFromString(html, 'text/html');
 
@@ -157,10 +157,6 @@ export async function fetchBoothDetails(boothUrl: string): Promise<BoothDetails 
             };
           }
         }
-      } catch {
-        // try next proxy
-      }
-    }
   } catch (e) {
     console.warn('Client BOOTH fetch failed:', e);
   }

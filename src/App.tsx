@@ -13,65 +13,14 @@ import { YMM4Plugin, ThemeMode, FilterState, PageSize } from './types';
 import { getStoredTheme, applyTheme } from './utils/theme';
 import { parseGithubRepo } from './utils/github';
 import { fetchExternalPlugins } from './utils/externalSearch';
+import { fetchViaCorsProxies, fetchWithTimeout } from './utils/fetchWithFallback';
 import { SITE_VERSION } from './config/version';
 import { getSiteNameFromUrl } from './utils/site';
 import { getPluginNumericPrice } from './utils/price';
 import { getPluginUpdatedEffectiveTime, getPluginPublishedEffectiveTime } from './utils/date';
 import { RefreshCw, AlertCircle, Package, Info, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, SlidersHorizontal, ExternalLink } from 'lucide-react';
 
-async function fetchDirectYmm4Plugins(): Promise<YMM4Plugin[]> {
-  const fetchWithProxy = async (url: string) => {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return res;
-    } catch (e) {
-      // Direct fetch failed (e.g. CORS)
-    }
-    try {
-      const proxyRes = await fetch(`https://corsproxy.org/?${encodeURIComponent(url)}`);
-      if (proxyRes.ok) return proxyRes;
-    } catch (e) {
-      // CORS proxy 1 failed
-    }
-    try {
-      const proxyRes2 = await fetch(`https://corsproxy.io/?${encodeURIComponent(url)}`);
-      if (proxyRes2.ok) return proxyRes2;
-    } catch (e) {
-      // CORS proxy 2 failed
-    }
-    try {
-      const proxyRes3 = await fetch(`https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`);
-      if (proxyRes3.ok) return proxyRes3;
-    } catch (e) {
-      // CORS proxy 3 failed
-    }
-    return null;
-  };
-
-  const [ymlRes, ghListRes] = await Promise.all([
-    fetchWithProxy('https://manjubox.net/ymm4plugins.yml'),
-    fetchWithProxy('https://manjubox.net/api/ymm4plugins/github/list')
-  ]);
-
-  let yamlRawData: any = null;
-  if (ymlRes && ymlRes.ok) {
-    const text = await ymlRes.text();
-    try {
-      yamlRawData = yaml.parse(text);
-    } catch (e) {
-      console.error('YAML parse error:', e);
-    }
-  }
-
-  let githubList: any[] = [];
-  if (ghListRes && ghListRes.ok) {
-    try {
-      githubList = await ghListRes.json();
-    } catch (e) {
-      console.error('GitHub list JSON parse error:', e);
-    }
-  }
-
+function buildManjuPlugins(yamlRawData: any, githubList: any[]): YMM4Plugin[] {
   const ghMap = new Map<string, any>();
   if (Array.isArray(githubList)) {
     for (const item of githubList) {
@@ -173,8 +122,6 @@ async function fetchDirectYmm4Plugins(): Promise<YMM4Plugin[]> {
       p => p.githubUser?.toLowerCase() === ghItem.user.toLowerCase() && p.githubRepo?.toLowerCase() === ghItem.repo.toLowerCase()
     );
     if (!exists) {
-      // In manjubox GitHub list, ghItem.name is the release tag/title (e.g. "v1.0.0").
-      // We must avoid setting the release tag as the plugin name, falling back to repository name.
       const isReleaseTag = (s?: string) => !s || /^v?\d+(\.\d+)*/i.test(String(s).trim()) || /^【?v?\d+/i.test(String(s).trim()) || String(s).toLowerCase().startsWith('release') || s === ghItem.tag_name;
       const cleanName = ghItem.name && !isReleaseTag(ghItem.name) ? ghItem.name : ghItem.repo;
 
@@ -203,9 +150,62 @@ async function fetchDirectYmm4Plugins(): Promise<YMM4Plugin[]> {
   return normalizedPlugins;
 }
 
+async function fetchDirectYmm4PluginsProgressive(
+  onPartial?: (plugins: YMM4Plugin[]) => void
+): Promise<YMM4Plugin[]> {
+  let yamlRawData: any = null;
+  let githubList: any[] = [];
+
+  const emit = () => {
+    const built = buildManjuPlugins(yamlRawData, githubList);
+    if (built.length > 0 && onPartial) {
+      onPartial(built);
+    }
+    return built;
+  };
+
+  const ymlPromise = fetchViaCorsProxies('https://manjubox.net/ymm4plugins.yml', {
+    timeoutMs: 8000,
+    skipDirect: true,
+    raceProxies: true
+  }).then(async (ymlRes) => {
+    if (ymlRes && ymlRes.ok) {
+      const text = await ymlRes.text();
+      try {
+        yamlRawData = yaml.parse(text);
+        emit();
+      } catch (e) {
+        console.error('YAML parse error:', e);
+      }
+    }
+  }).catch(() => {});
+
+  const ghPromise = fetchViaCorsProxies('https://manjubox.net/api/ymm4plugins/github/list', {
+    timeoutMs: 8000,
+    skipDirect: true,
+    raceProxies: true
+  }).then(async (ghListRes) => {
+    if (ghListRes && ghListRes.ok) {
+      try {
+        const parsed = await ghListRes.json();
+        if (Array.isArray(parsed)) {
+          githubList = parsed;
+          emit();
+        }
+      } catch (e) {
+        console.error('GitHub list JSON parse error:', e);
+      }
+    }
+  }).catch(() => {});
+
+  await Promise.all([ymlPromise, ghPromise]);
+  return buildManjuPlugins(yamlRawData, githubList);
+}
+
 export default function App() {
   const [plugins, setPlugins] = useState<YMM4Plugin[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isStreamingMore, setIsStreamingMore] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
 
@@ -249,13 +249,13 @@ export default function App() {
     selectedHosts: [],
     hostFilter: 'all',
     statusFilter: 'all',
-    sortBy: 'publishedAt',
+    sortBy: 'updatedAt',
     sortOrder: 'desc',
     pageSize: 20,
     currentPage: 1,
     batchDownloadMode: 'zip',
-    githubExternalMode: 'show',
-    boothExternalMode: 'show'
+    githubExternalMode: 'hide',
+    boothExternalMode: 'hide'
   });
 
   // YMM4 Latest Version State from RSS
@@ -263,59 +263,60 @@ export default function App() {
 
   useEffect(() => {
     const fetchYmm4Version = async () => {
-      // 1. Try local Express API route
+      let resolvedFromCache = false;
+      const VERSION_CACHE_KEY = 'ymm4_version_cache_v1';
+
+      // 1. Show cached version from browser localStorage quickly if available
       try {
-        const res = await fetch('/api/ymm4/latest-version');
+        const cachedVer = localStorage.getItem(VERSION_CACHE_KEY);
+        if (cachedVer && cachedVer !== '不明') {
+          setYmm4Version(cachedVer);
+          resolvedFromCache = true;
+        }
+      } catch {
+        // ignore storage error
+      }
+
+      // 2. Try local Express API route if running on Node server
+      try {
+        const res = await fetchWithTimeout('/api/ymm4/latest-version', {}, 4000);
         if (res.ok) {
           const data = await res.json();
           if (data && data.success && data.version && data.version !== '不明') {
             setYmm4Version(data.version);
-            return;
+            try { localStorage.setItem(VERSION_CACHE_KEY, data.version); } catch {}
+            resolvedFromCache = true;
           }
         }
       } catch (e) {
         // Local Express API route unavailable
       }
 
-      // 2. Try static generated plugins-data.json
+      // 3. Always check ManjuBox RSS as highest-priority source when a visitor opens the site
       try {
-        const staticRes = await fetch('./plugins-data.json');
-        if (staticRes.ok) {
-          const staticData = await staticRes.json();
-          if (staticData && staticData.ymm4Version && staticData.ymm4Version !== '不明') {
-            setYmm4Version(staticData.ymm4Version);
+        const res = await fetchViaCorsProxies('https://manjubox.net/rss.xml', {
+          timeoutMs: 7000,
+          skipDirect: true,
+          raceProxies: true
+        });
+        if (res && res.ok) {
+          const xmlText = await res.text();
+          const match = xmlText.match(/ゆっくりMovieMaker\s+(?:v|ver\.?)?\s*([4-9]\.\d+(?:\.\d+)?(?:\.\d+)?)/i) || xmlText.match(/v?4\.\d+(?:\.\d+)?(?:\.\d+)?/i);
+          if (match) {
+            let ver = match[1] || match[0];
+            if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
+            setYmm4Version(ver);
+            try { localStorage.setItem(VERSION_CACHE_KEY, ver); } catch {}
             return;
           }
         }
       } catch (e) {
-        // static file unavailable
+        // RSS proxy fallback failed
       }
 
-      // 3. Fallback: Proxy RSS fetch
-      const rssProxies = [
-        `https://corsproxy.io/?${encodeURIComponent('https://manjubox.net/rss.xml')}`,
-        `https://api.allorigins.win/raw?url=${encodeURIComponent('https://manjubox.net/rss.xml')}`
-      ];
-
-      for (const proxyUrl of rssProxies) {
-        try {
-          const res = await fetch(proxyUrl);
-          if (res.ok) {
-            const xmlText = await res.text();
-            const match = xmlText.match(/ゆっくりMovieMaker\s+(?:v|ver\.?)?\s*([4-9]\.\d+(?:\.\d+)?(?:\.\d+)?)/i) || xmlText.match(/v?4\.\d+(?:\.\d+)?(?:\.\d+)?/i);
-            if (match) {
-              let ver = match[1] || match[0];
-              if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
-              setYmm4Version(ver);
-              return;
-            }
-          }
-        } catch (e) {
-          // continue proxy
-        }
+      if (!resolvedFromCache) {
+        setYmm4Version('不明');
       }
-
-      setYmm4Version('不明');
     };
 
     fetchYmm4Version();
@@ -340,168 +341,146 @@ export default function App() {
     applyTheme(themeMode);
   }, []);
 
-  // Fetch Plugins Data
+  // Fetch Plugins Data (ManjuBox API highest priority, no data files stored in site folder)
+  const PLUGINS_CACHE_KEY = 'ymm4_plugins_cache_v1';
+
   const loadPlugins = async (forceFresh: boolean = false) => {
     setIsLoading(true);
     setError(null);
-    try {
-      let basePlugins: YMM4Plugin[] = [];
-      let data: any = null;
+    let hasShownAny = false;
 
-      // If forceFresh is true, prioritize live direct fetch
-      if (forceFresh) {
-        // Try live direct fetch from manjubox.net via CORS proxies first
-        const directPlugins = await fetchDirectYmm4Plugins();
-        if (directPlugins && directPlugins.length > 0) {
-          basePlugins = directPlugins;
-          // Also fetch live external GitHub & BOOTH items
-          try {
-            const externalItems = await fetchExternalPlugins(basePlugins);
-            if (externalItems && externalItems.length > 0) {
-              basePlugins = [...basePlugins, ...externalItems];
-            }
-          } catch (e) {
-            console.warn('Live external fetch failed:', e);
-          }
-          setPlugins(basePlugins);
-          setLastUpdated(new Date().toISOString());
-          setIsLoading(false);
-          return;
-        }
+    const isVersionString = (s?: string) => !s || /^v?\d+(\.\d+)*/i.test(String(s).trim()) || /^【?v?\d+/i.test(String(s).trim()) || String(s).toLowerCase().startsWith('release') || s === '無題プラグイン' || s === 'Link';
+    const cleanPluginList = (list: YMM4Plugin[]) => list.map(p => {
+      if (isVersionString(p.name)) {
+        return { ...p, name: p.githubRepo || (p.extraGhData && p.extraGhData.repo) || p.name };
       }
+      return p;
+    });
 
-      // 1. Try local Express API route (in development / server container)
+    const saveToBrowserCache = (list: YMM4Plugin[], ts: string) => {
       try {
-        const res = await fetch('/api/ymm4/plugins');
-        const contentType = res.headers.get('content-type');
-        if (res.ok && contentType && contentType.includes('application/json')) {
-          data = await res.json();
+        localStorage.setItem(PLUGINS_CACHE_KEY, JSON.stringify({ timestamp: ts, plugins: list }));
+      } catch {
+        // ignore quota error
+      }
+    };
+
+    const getItemKey = (p: YMM4Plugin) => {
+      if (p.githubUser && p.githubRepo) return `gh:${p.githubUser.toLowerCase()}/${p.githubRepo.toLowerCase()}`;
+      if (p.url) return `url:${p.url.split('?')[0].toLowerCase().replace(/\/$/, '')}`;
+      return `id:${p.id}`;
+    };
+
+    const mergeAndSetPlugins = (incoming: YMM4Plugin[], ts?: string) => {
+      const cleaned = cleanPluginList(incoming);
+      if (cleaned.length === 0) return;
+
+      hasShownAny = true;
+      setIsLoading(false);
+      setError(null);
+      const effectiveTs = ts || new Date().toISOString();
+
+      setPlugins((current) => {
+        const mergedMap = new Map<string, YMM4Plugin>();
+        for (const p of current) {
+          mergedMap.set(getItemKey(p), p);
         }
-      } catch (e) {
-        console.warn('Local Express API route unavailable, checking static bundle...');
+
+        for (const p of cleaned) {
+          const key = getItemKey(p);
+          const existing = mergedMap.get(key);
+          if (existing) {
+            let bestName = p.name;
+            if (isVersionString(bestName)) {
+              bestName = !isVersionString(existing.name) ? existing.name : (p.githubRepo || existing.githubRepo || p.name);
+            }
+
+            mergedMap.set(key, {
+              ...existing,
+              ...p,
+              name: bestName,
+              isExternalSource: p.isExternalSource ?? false,
+              price: p.price || existing.price,
+              description: p.description || existing.description,
+              version: p.version || existing.version,
+              updatedAt: p.updatedAt || existing.updatedAt,
+              publishedAt: p.publishedAt || existing.publishedAt,
+              extraGhData: p.extraGhData || existing.extraGhData
+            });
+          } else {
+            mergedMap.set(key, p);
+          }
+        }
+
+        const merged = Array.from(mergedMap.values());
+        saveToBrowserCache(merged, effectiveTs);
+        return merged;
+      });
+      setLastUpdated(effectiveTs);
+    };
+
+    try {
+      // 1. Show browser localStorage cache immediately if not forceFresh (instant first paint)
+      if (!forceFresh) {
+        try {
+          const cachedRaw = localStorage.getItem(PLUGINS_CACHE_KEY);
+          if (cachedRaw) {
+            const cached = JSON.parse(cachedRaw);
+            if (cached && Array.isArray(cached.plugins) && cached.plugins.length > 0) {
+              mergeAndSetPlugins(cached.plugins, cached.timestamp);
+            }
+          }
+        } catch {
+          // ignore cache parse error
+        }
       }
 
-      const isVersionString = (s?: string) => !s || /^v?\d+(\.\d+)*/i.test(String(s).trim()) || /^【?v?\d+/i.test(String(s).trim()) || String(s).toLowerCase().startsWith('release') || s === '無題プラグイン' || s === 'Link';
-      const cleanPluginList = (list: YMM4Plugin[]) => list.map(p => {
-        if (isVersionString(p.name)) {
-          return { ...p, name: p.githubRepo || (p.extraGhData && p.extraGhData.repo) || p.name };
-        }
-        return p;
+      // 2. Race/run local Express API and ManjuBox API progressively in parallel
+      const serverPromise = !forceFresh
+        ? fetchWithTimeout('/api/ymm4/plugins', {}, 5000)
+            .then(async (res) => {
+              const contentType = res.headers.get('content-type');
+              if (res.ok && contentType && contentType.includes('application/json')) {
+                const data = await res.json();
+                if (data && data.success && Array.isArray(data.plugins) && data.plugins.length > 0) {
+                  mergeAndSetPlugins(data.plugins, data.timestamp);
+                  if (data.ymm4Version && data.ymm4Version !== '不明') {
+                    setYmm4Version(data.ymm4Version);
+                  }
+                }
+              }
+            })
+            .catch(() => {})
+        : Promise.resolve();
+
+      // Always prioritize ManjuBox API live check whenever a visitor opens the site
+      const manjuPromise = fetchDirectYmm4PluginsProgressive((partialPlugins) => {
+        mergeAndSetPlugins(partialPlugins);
+      }).catch((e) => {
+        console.warn('ManjuBox API progressive fetch failed:', e);
+        return [] as YMM4Plugin[];
       });
 
-      if (data && data.success && Array.isArray(data.plugins) && data.plugins.length > 0) {
-        basePlugins = cleanPluginList(data.plugins);
-        setPlugins(basePlugins);
-        if (data.ymm4Version && data.ymm4Version !== '不明') {
-          setYmm4Version(data.ymm4Version);
-        }
-        setLastUpdated(data.timestamp || new Date().toISOString());
-      } else {
-        // 2. Try static generated plugins-data.json (for GitHub Pages / static hosting)
-        const staticCandidates = [
-          './plugins-data.json',
-          'plugins-data.json',
-          '/plugins-data.json',
-          `${((import.meta as any).env?.BASE_URL || '').replace(/\/$/, '')}/plugins-data.json`
-        ];
+      const [, liveManjuPlugins] = await Promise.all([serverPromise, manjuPromise]);
 
-        for (const url of staticCandidates) {
-          try {
-            const staticRes = await fetch(url);
-            const contentType = staticRes.headers.get('content-type');
-            if (staticRes.ok && (!contentType || contentType.includes('application/json') || contentType.includes('text/plain'))) {
-              const staticData = await staticRes.json();
-              if (staticData && Array.isArray(staticData.plugins) && staticData.plugins.length > 0) {
-                basePlugins = cleanPluginList(staticData.plugins);
-                setPlugins(basePlugins);
-                if (staticData.ymm4Version && staticData.ymm4Version !== '不明') {
-                  setYmm4Version(staticData.ymm4Version);
-                }
-                setLastUpdated(staticData.timestamp || new Date().toISOString());
-                break;
-              }
-            }
-          } catch (e) {
-            // try next candidate
-          }
-        }
+      // 3. Stream external GitHub plugins progressively as each batch passes .ymme/.dll verification
+      setIsStreamingMore(true);
+      fetchExternalPlugins(liveManjuPlugins || [], (batch) => {
+        mergeAndSetPlugins(batch);
+      }).catch((e) => {
+        console.warn('Progressive external fetch failed:', e);
+      }).finally(() => {
+        setIsStreamingMore(false);
+      });
 
-        // 3. CORS Proxy Fallback if static JSON is missing or empty
-        if (basePlugins.length === 0) {
-          const directPlugins = await fetchDirectYmm4Plugins();
-          if (directPlugins && directPlugins.length > 0) {
-            basePlugins = cleanPluginList(directPlugins);
-            setPlugins(basePlugins);
-            setLastUpdated(new Date().toISOString());
-          } else {
-            setError('プラグインデータの取得に失敗しました。');
-          }
-        }
-      }
-
-      // 4. Background live update check for each accessing user to get the absolute latest updates
-      if (basePlugins.length > 0) {
-        fetchDirectYmm4Plugins().then(async (livePlugins) => {
-          if (livePlugins && livePlugins.length > 0) {
-            // Fetch any new external GitHub/BOOTH items live
-            const externalItems = await fetchExternalPlugins(livePlugins).catch(() => []);
-            const allLiveFetched = cleanPluginList(externalItems.length > 0 ? [...livePlugins, ...externalItems] : livePlugins);
-
-            // Smart merge with existing basePlugins so we never lose items or price/description metadata
-            setPlugins((current) => {
-              if (!current || current.length === 0) return allLiveFetched;
-              const mergedMap = new Map<string, YMM4Plugin>();
-              
-              // Key generator for deduplication
-              const getItemKey = (p: YMM4Plugin) => {
-                if (p.githubUser && p.githubRepo) return `gh:${p.githubUser.toLowerCase()}/${p.githubRepo.toLowerCase()}`;
-                if (p.url) return `url:${p.url.split('?')[0].toLowerCase().replace(/\/$/, '')}`;
-                return `id:${p.id}`;
-              };
-
-              // First add current plugins (server/cached data)
-              for (const p of current) {
-                mergedMap.set(getItemKey(p), p);
-              }
-
-              // Merge live items
-              for (const p of allLiveFetched) {
-                const key = getItemKey(p);
-                const existing = mergedMap.get(key);
-                if (existing) {
-                  // Protect existing plugin name from being replaced by release tags or generic names
-                  let bestName = existing.name;
-                  if (isVersionString(bestName)) {
-                    bestName = !isVersionString(p.name) ? p.name : (p.githubRepo || existing.githubRepo || p.name || existing.name);
-                  } else if (!isVersionString(p.name) && p.name !== p.githubRepo && !p.isExternalSource) {
-                    bestName = p.name;
-                  }
-
-                  mergedMap.set(key, {
-                    ...existing,
-                    ...p,
-                    name: bestName,
-                    price: p.price || existing.price,
-                    description: p.description && p.description.length > (existing.description?.length || 0) ? p.description : existing.description,
-                    version: p.version || existing.version,
-                    updatedAt: p.updatedAt || existing.updatedAt
-                  });
-                } else {
-                  mergedMap.set(key, p);
-                }
-              }
-
-              return Array.from(mergedMap.values());
-            });
-            setLastUpdated(new Date().toISOString());
-          }
-        }).catch((e) => {
-          console.warn('Background live refresh check failed:', e);
-        });
+      if (!hasShownAny) {
+        setError('プラグインデータの取得に失敗しました。');
       }
     } catch (err: any) {
       console.error('Error in loadPlugins:', err);
-      setError(err?.message || 'プラグイン情報の取得に失敗しました。');
+      if (!hasShownAny) {
+        setError(err?.message || 'プラグイン情報の取得に失敗しました。');
+      }
     } finally {
       setIsLoading(false);
     }
@@ -918,6 +897,14 @@ export default function App() {
             <div className="py-20 flex flex-col items-center justify-center gap-3 text-zinc-600 dark:text-zinc-400 bg-white dark:bg-zinc-900 border-2 border-zinc-900 dark:border-zinc-100">
               <RefreshCw className="w-8 h-8 animate-spin text-zinc-900 dark:text-zinc-100" />
               <p className="text-sm font-bold">Manjubox API からプラグイン情報を取得中...</p>
+            </div>
+          )}
+
+          {/* Streaming More Indicator */}
+          {!isLoading && isStreamingMore && (
+            <div className="flex items-center gap-2 px-4 py-2 text-xs text-zinc-500 dark:text-zinc-400 border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 rounded">
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              <span>GitHub からプラグインを追加取得中...</span>
             </div>
           )}
 

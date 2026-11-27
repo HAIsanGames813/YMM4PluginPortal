@@ -2,6 +2,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { X, GitBranch, Download, Calendar, FileText, AlertCircle, RefreshCw, ExternalLink, Tag, TrendingUp, Sparkles, Filter, Hash } from 'lucide-react';
 import { YMM4Plugin, GithubDetailData, GithubRelease } from '../types';
 import { MarkdownContent } from './MarkdownContent';
+import { fetchViaCorsProxies, fetchWithTimeout } from '../utils/fetchWithFallback';
 
 interface VersionModalProps {
   plugin: YMM4Plugin | null;
@@ -39,7 +40,7 @@ export const VersionModal: React.FC<VersionModalProps> = ({
 
         // 1. Try local Express API route (uses manjubox.net cached API + GitHub fallback)
         try {
-          const res = await fetch(`/api/ymm4/github-detail/${encodeURIComponent(user)}/${encodeURIComponent(repo)}`);
+          const res = await fetchWithTimeout(`/api/ymm4/github-detail/${encodeURIComponent(user)}/${encodeURIComponent(repo)}`, {}, 6000);
           const contentType = res.headers.get('content-type');
           if (res.ok && contentType && contentType.includes('application/json')) {
             const json = await res.json();
@@ -55,15 +56,38 @@ export const VersionModal: React.FC<VersionModalProps> = ({
             }
           }
         } catch (e) {
-          console.warn('API route not available, trying direct GitHub API');
+          console.warn('API route not available, trying manjubox.net via CORS proxy');
         }
 
-        // 2. Direct Fallback to GitHub API (for GitHub Pages static hosting)
+        // 2. Fallback to manjubox.net API via CORS proxy (bypasses GitHub API rate limits on static hosting)
         if (!fetched) {
           try {
-            const ghRes = await fetch(`https://api.github.com/repos/${user}/${repo}/releases`, {
-              headers: { 'Accept': 'application/vnd.github.v3+json' }
+            const manjuUrl = `https://manjubox.net/api/ymm4plugins/github/detail/${encodeURIComponent(user)}/${encodeURIComponent(repo)}`;
+            const proxyRes = await fetchViaCorsProxies(manjuUrl, {
+              timeoutMs: 7000,
+              skipDirect: true,
+              raceProxies: true
             });
+            if (proxyRes && proxyRes.ok) {
+              const data = await proxyRes.json().catch(() => null);
+              if (data && !data.error) {
+                if (Array.isArray(data)) releasesList = data;
+                else if (Array.isArray(data.releases)) releasesList = data.releases;
+                else if (data.tag_name) releasesList = [data];
+                if (releasesList.length > 0) fetched = true;
+              }
+            }
+          } catch (e) {
+            console.warn('manjubox proxy fetch failed, trying direct GitHub API');
+          }
+        }
+
+        // 3. Direct Fallback to GitHub API (for GitHub Pages static hosting)
+        if (!fetched) {
+          try {
+            const ghRes = await fetchWithTimeout(`https://api.github.com/repos/${user}/${repo}/releases`, {
+              headers: { 'Accept': 'application/vnd.github.v3+json' }
+            }, 8000);
             if (ghRes.ok) {
               const raw = await ghRes.json();
               if (Array.isArray(raw)) {

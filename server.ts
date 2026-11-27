@@ -3,6 +3,7 @@ import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import yaml from 'yaml';
 import fs from 'fs';
+import JSZip from 'jszip';
 
 async function startServer() {
   const app = express();
@@ -10,25 +11,7 @@ async function startServer() {
 
   app.use(express.json());
 
-  // --- Directories & Persistent Storage Setup ---
-  const DATA_DIR = path.join(process.cwd(), 'data');
-  const READMES_DIR = path.join(DATA_DIR, 'readmes');
-  const DB_FILE = path.join(DATA_DIR, 'plugins-db.json');
-  const PUBLIC_DB_FILE = path.join(process.cwd(), 'public', 'plugins-data.json');
-  const BOOTH_CACHE_FILE = path.join(DATA_DIR, 'booth-cache.json');
-
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(READMES_DIR)) {
-    fs.mkdirSync(READMES_DIR, { recursive: true });
-  }
-  const publicDir = path.join(process.cwd(), 'public');
-  if (!fs.existsSync(publicDir)) {
-    fs.mkdirSync(publicDir, { recursive: true });
-  }
-
-  // --- In-Memory State ---
+  // --- In-Memory State (No plugin data files persisted in site folder) ---
   let pluginsDatabase: {
     success: boolean;
     timestamp: string;
@@ -40,10 +23,10 @@ async function startServer() {
     timestamp: new Date().toISOString(),
     ymm4Version: '不明',
     plugins: [],
-    syncStats: { added: 0, updated: 0, unchanged: 0, lastSync: new Date().toISOString() }
+    syncStats: { added: 0, updated: 0, unchanged: 0, lastSync: '' }
   };
 
-  let boothCache: Record<string, {
+  const boothCache: Record<string, {
     author: string;
     title?: string;
     price?: string;
@@ -52,66 +35,23 @@ async function startServer() {
     cachedAt: string;
   }> = {};
 
-  // Load BOOTH cache from disk if available
-  try {
-    if (fs.existsSync(BOOTH_CACHE_FILE)) {
-      const raw = fs.readFileSync(BOOTH_CACHE_FILE, 'utf-8');
-      boothCache = JSON.parse(raw) || {};
-    }
-  } catch (err) {
-    console.warn('[Storage] Failed to read booth-cache.json:', err);
-  }
+  const readmeCache = new Map<string, string>();
 
-  // Load existing database from disk (data/plugins-db.json or public/plugins-data.json)
-  try {
-    let loaded = false;
-    if (fs.existsSync(DB_FILE)) {
-      const raw = fs.readFileSync(DB_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.plugins) && parsed.plugins.length > 0) {
-        pluginsDatabase = parsed;
-        loaded = true;
-        console.log(`[Storage] Loaded ${parsed.plugins.length} plugins from data/plugins-db.json`);
-      }
-    }
-    if (!loaded && fs.existsSync(PUBLIC_DB_FILE)) {
-      const raw = fs.readFileSync(PUBLIC_DB_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.plugins) && parsed.plugins.length > 0) {
-        pluginsDatabase = parsed;
-        console.log(`[Storage] Loaded ${parsed.plugins.length} plugins from public/plugins-data.json`);
-      }
-    }
-  } catch (err) {
-    console.warn('[Storage] Error loading initial database from disk:', err);
-  }
-
-  // Helper to save BOOTH cache
+  // Helper to update in-memory BOOTH cache
   function saveBoothCache() {
-    try {
-      fs.writeFileSync(BOOTH_CACHE_FILE, JSON.stringify(boothCache, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('[Storage] Failed to save booth-cache.json:', err);
-    }
+    // In-memory only: nothing written to disk
   }
 
-  // Helper to save Plugins Database atomically
+  // Helper to update in-memory Plugins Database metadata
   function savePluginsDatabase(stats?: { added: number; updated: number; unchanged: number }) {
-    try {
-      if (stats) {
-        pluginsDatabase.syncStats = {
-          ...stats,
-          lastSync: new Date().toISOString()
-        };
-      }
-      pluginsDatabase.timestamp = new Date().toISOString();
-      const content = JSON.stringify(pluginsDatabase, null, 2);
-      fs.writeFileSync(DB_FILE, content, 'utf-8');
-      fs.writeFileSync(PUBLIC_DB_FILE, content, 'utf-8');
-      console.log(`[Storage] Saved database (${pluginsDatabase.plugins.length} items) to disk and public folder.`);
-    } catch (err) {
-      console.error('[Storage] Error saving plugins database:', err);
+    if (stats) {
+      pluginsDatabase.syncStats = {
+        ...stats,
+        lastSync: new Date().toISOString()
+      };
     }
+    pluginsDatabase.timestamp = new Date().toISOString();
+    console.log(`[Memory] Updated in-memory database (${pluginsDatabase.plugins.length} items).`);
   }
 
   // Helper to extract GitHub user and repo from a URL string
@@ -173,6 +113,132 @@ async function startServer() {
     return `id:${p.id}`;
   }
 
+  // --- Resilient Fetch Helpers ---
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function buildGithubHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    const headers: Record<string, string> = {
+      'User-Agent': 'YMM4-Plugin-Portal-Server',
+      'Accept': 'application/vnd.github+json',
+      ...extra
+    };
+    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return headers;
+  }
+
+  async function fetchWithRetry(
+    url: string,
+    options: RequestInit = {},
+    config: { retries?: number; timeoutMs?: number; backoffMs?: number } = {}
+  ): Promise<Response | null> {
+    const { retries = 2, timeoutMs = 12000, backoffMs = 800 } = config;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { ...options, signal: controller.signal });
+        clearTimeout(timer);
+        if (res.ok) return res;
+
+        const isRetryable = res.status === 429 || res.status >= 500 || res.status === 408;
+        const isGhRateLimit = res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0';
+        if ((isRetryable || isGhRateLimit) && attempt < retries) {
+          const retryAfter = res.headers.get('retry-after');
+          let waitMs = backoffMs * Math.pow(2, attempt);
+          if (retryAfter) {
+            const sec = parseInt(retryAfter, 10);
+            if (!isNaN(sec) && sec > 0 && sec <= 15) waitMs = sec * 1000;
+          }
+          await sleep(waitMs);
+          continue;
+        }
+        return res;
+      } catch {
+        clearTimeout(timer);
+        if (attempt < retries) {
+          await sleep(backoffMs * Math.pow(2, attempt));
+          continue;
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const MAX_ZIP_CHECK_BYTES = 50 * 1024 * 1024; // 50MB
+
+  async function hasValidYmm4ReleaseAssets(
+    owner: string,
+    repo: string
+  ): Promise<{ ok: boolean; valid: boolean; latestTag: string | null }> {
+    const releasesUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/releases?per_page=5`;
+    try {
+      const res = await fetchWithRetry(releasesUrl, { headers: buildGithubHeaders() }, { retries: 1, timeoutMs: 10000 });
+      if (!res || !res.ok) {
+        return { ok: false, valid: false, latestTag: null };
+      }
+      const releases = await res.json();
+      if (!Array.isArray(releases) || releases.length === 0) {
+        return { ok: true, valid: false, latestTag: null };
+      }
+
+      const latestTag = releases[0]?.tag_name || null;
+
+      // 1. Check direct .ymme / .dll assets
+      for (const rel of releases) {
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        for (const asset of assets) {
+          if (asset.name && /\.(ymme|dll)$/i.test(asset.name)) {
+            return { ok: true, valid: true, latestTag };
+          }
+        }
+      }
+
+      // 2. Check inside .zip release assets
+      let zipChecked = 0;
+      for (const rel of releases) {
+        const assets = Array.isArray(rel.assets) ? rel.assets : [];
+        for (const asset of assets) {
+          if (zipChecked >= 3) break;
+          if (!asset.name || !/\.zip$/i.test(asset.name) || !asset.browser_download_url) continue;
+          if (typeof asset.size === 'number' && asset.size > MAX_ZIP_CHECK_BYTES) continue;
+
+          zipChecked++;
+          try {
+            const zipRes = await fetchWithRetry(
+              asset.browser_download_url,
+              { headers: { 'User-Agent': 'YMM4-Plugin-Portal-Server' } },
+              { retries: 1, timeoutMs: 15000 }
+            );
+            if (!zipRes || !zipRes.ok) continue;
+
+            const buf = await zipRes.arrayBuffer();
+            if (buf.byteLength > MAX_ZIP_CHECK_BYTES) continue;
+
+            const zip = await JSZip.loadAsync(buf);
+            const hasPluginBinary = Object.keys(zip.files).some((fileName) => {
+              const entry = zip.files[fileName];
+              return entry && !entry.dir && /\.(ymme|dll)$/i.test(fileName);
+            });
+            if (hasPluginBinary) {
+              return { ok: true, valid: true, latestTag };
+            }
+          } catch {
+            // ignore zip inspection error for this asset
+          }
+        }
+        if (zipChecked >= 3) break;
+      }
+
+      return { ok: true, valid: false, latestTag };
+    } catch {
+      return { ok: false, valid: false, latestTag: null };
+    }
+  }
+
   // --- Core Sync & Diff Engine ---
   let isSyncing = false;
 
@@ -190,8 +256,9 @@ async function startServer() {
 
       // 1. Fetch latest YMM4 version
       let ymm4Version = pluginsDatabase.ymm4Version || '不明';
+      let fetchedVersion = false;
       try {
-        const rssRes = await fetch('https://manjubox.net/rss.xml', { headers }).catch(() => null);
+        const rssRes = await fetchWithRetry('https://manjubox.net/rss.xml', { headers }, { retries: 2, timeoutMs: 10000 });
         if (rssRes && rssRes.ok) {
           const xmlText = await rssRes.text();
           const match = xmlText.match(/ゆっくりMovieMaker\s+(?:v|ver\.?)?\s*([4-9]\.\d+(?:\.\d+)?(?:\.\d+)?)/i)
@@ -200,20 +267,39 @@ async function startServer() {
             let ver = match[1] || match[0];
             if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
             ymm4Version = ver;
+            fetchedVersion = true;
           }
         }
       } catch (e) {
         console.warn('[Sync] Failed to fetch YMM4 version from RSS:', e);
       }
 
+      if (!fetchedVersion) {
+        try {
+          const tagsRes = await fetchWithRetry('https://api.github.com/repos/manju-summoner/YukkuriMovieMaker4/tags', {
+            headers: buildGithubHeaders()
+          }, { retries: 1, timeoutMs: 8000 });
+          if (tagsRes && tagsRes.ok) {
+            const tags = await tagsRes.json();
+            if (Array.isArray(tags) && tags.length > 0 && tags[0].name) {
+              let ver = String(tags[0].name).trim();
+              if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
+              ymm4Version = ver;
+            }
+          }
+        } catch (e) {
+          console.warn('[Sync] Failed to fetch YMM4 version from GitHub tags:', e);
+        }
+      }
+
       // 2. Fetch YAML & GitHub list from manjubox
       const [ymlRes, ghListRes] = await Promise.allSettled([
-        fetch('https://manjubox.net/ymm4plugins.yml', { headers }),
-        fetch('https://manjubox.net/api/ymm4plugins/github/list', { headers })
+        fetchWithRetry('https://manjubox.net/ymm4plugins.yml', { headers }, { retries: 3, timeoutMs: 15000 }),
+        fetchWithRetry('https://manjubox.net/api/ymm4plugins/github/list', { headers }, { retries: 3, timeoutMs: 15000 })
       ]);
 
       let yamlRawData: any = null;
-      if (ymlRes.status === 'fulfilled' && ymlRes.value.ok) {
+      if (ymlRes.status === 'fulfilled' && ymlRes.value && ymlRes.value.ok) {
         const text = await ymlRes.value.text();
         try {
           yamlRawData = yaml.parse(text);
@@ -223,7 +309,7 @@ async function startServer() {
       }
 
       let githubList: any[] = [];
-      if (ghListRes.status === 'fulfilled' && ghListRes.value.ok) {
+      if (ghListRes.status === 'fulfilled' && ghListRes.value && ghListRes.value.ok) {
         try {
           githubList = await ghListRes.value.json();
         } catch (err) {
@@ -378,66 +464,85 @@ async function startServer() {
         }
       }
 
-      // 3. Search External GitHub - STRICTLY topic:ymm4-plugin ONLY (Never search title/description)
+      // 3. Search External GitHub - STRICTLY topic:ymm4-plugin ONLY (with .ymme/.dll release check)
       try {
-        const ghSearchQueries = [
-          'q=topic:ymm4-plugin'
-        ];
+        const maxPages = 5;
+        const perPage = 100;
+        const ghCandidates: Array<{ item: any; itemTopics: string[] }> = [];
 
-        for (const q of ghSearchQueries) {
+        for (let page = 1; page <= maxPages; page++) {
           try {
-            const ghRes = await fetch(`https://api.github.com/search/repositories?${q}&per_page=50`, {
-              headers: { 'User-Agent': 'YMM4-Plugin-Portal-Server', 'Accept': 'application/vnd.github+json' }
-            });
-            if (ghRes.ok) {
-              const data = await ghRes.json();
-              if (data && Array.isArray(data.items)) {
-                for (const item of data.items) {
-                  if (!item.owner || !item.name) continue;
-                  const ownerLogin = item.owner.login.toLowerCase();
-                  if (ownerLogin === 'manju-summoner') continue;
+            const ghRes = await fetchWithRetry(
+              `https://api.github.com/search/repositories?q=topic:ymm4-plugin&sort=updated&order=desc&per_page=${perPage}&page=${page}`,
+              { headers: buildGithubHeaders() },
+              { retries: 2, timeoutMs: 12000 }
+            );
+            if (!ghRes || !ghRes.ok) break;
+            const data = await ghRes.json();
+            if (!data || !Array.isArray(data.items) || data.items.length === 0) break;
 
-                  // STRICT REQUIREMENT: Topic MUST contain 'ymm4-plugin' (never match by name/description)
-                  const itemTopics: string[] = Array.isArray(item.topics) ? item.topics : [];
-                  const hasYmm4PluginTopic = itemTopics.some((t: string) => t.toLowerCase() === 'ymm4-plugin');
-                  if (!hasYmm4PluginTopic) continue;
+            for (const item of data.items) {
+              if (!item.owner || !item.name) continue;
+              const ownerLogin = item.owner.login.toLowerCase();
+              if (ownerLogin === 'manju-summoner') continue;
 
-                  const key = `${ownerLogin}/${item.name.toLowerCase()}`;
-                  const htmlUrl = (item.html_url || `https://github.com/${item.owner.login}/${item.name}`).toLowerCase();
+              // STRICT REQUIREMENT: Topic MUST contain 'ymm4-plugin' (never match by name/description)
+              const itemTopics: string[] = Array.isArray(item.topics) ? item.topics : [];
+              const hasYmm4PluginTopic = itemTopics.some((t: string) => t.toLowerCase() === 'ymm4-plugin');
+              if (!hasYmm4PluginTopic) continue;
 
-                  if (officialGhKeys.has(key) || officialUrls.has(htmlUrl)) continue;
+              const key = `${ownerLogin}/${item.name.toLowerCase()}`;
+              const htmlUrl = (item.html_url || `https://github.com/${item.owner.login}/${item.name}`).toLowerCase();
 
-                  officialGhKeys.add(key);
-                  officialUrls.add(htmlUrl);
+              if (officialGhKeys.has(key) || officialUrls.has(htmlUrl)) continue;
 
-                  const pluginType = mapTopicsToCategory(itemTopics);
-
-                  fetchedFreshPlugins.push({
-                    id: `ext-gh-${item.id || `${item.owner.login}-${item.name}`}`,
-                    name: item.name,
-                    author: item.owner.login,
-                    type: pluginType,
-                    description: item.description || 'GitHubで公開されているYMM4プラグインです。',
-                    url: item.html_url,
-                    links: [{ name: 'GitHub Repo', url: item.html_url }],
-                    isGithub: true,
-                    githubUser: item.owner.login,
-                    githubRepo: item.name,
-                    version: item.default_branch || 'main',
-                    updatedAt: item.updated_at || '',
-                    publishedAt: item.created_at || '',
-                    isEnabled: true,
-                    license: item.license?.spdx_id || item.license?.name || '',
-                    tags: itemTopics.length > 0 ? itemTopics : ['ymm4-plugin', 'GitHub', '外部検索'],
-                    isExternalSource: true,
-                    sourceName: 'GitHub'
-                  });
-                }
-              }
+              officialGhKeys.add(key);
+              officialUrls.add(htmlUrl);
+              ghCandidates.push({ item, itemTopics });
             }
+
+            if (data.items.length < perPage) break;
+            await sleep(400);
           } catch (e) {
-            console.warn(`[Sync] GitHub search error for query ${q}:`, e);
+            console.warn(`[Sync] GitHub search error for page ${page}:`, e);
+            break;
           }
+        }
+
+        const ghCheckLimit = 4;
+        for (let i = 0; i < ghCandidates.length; i += ghCheckLimit) {
+          const chunk = ghCandidates.slice(i, i + ghCheckLimit);
+          await Promise.all(chunk.map(async ({ item, itemTopics }) => {
+            const check = await hasValidYmm4ReleaseAssets(item.owner.login, item.name);
+            if (!check.ok || !check.valid) {
+              if (check.ok && !check.valid) {
+                console.log(`[Sync] Skipping GitHub repo without .ymme/.dll in releases: ${item.owner.login}/${item.name}`);
+              }
+              return;
+            }
+
+            const pluginType = mapTopicsToCategory(itemTopics);
+            fetchedFreshPlugins.push({
+              id: `ext-gh-${item.id || `${item.owner.login}-${item.name}`}`,
+              name: item.name,
+              author: item.owner.login,
+              type: pluginType,
+              description: item.description || 'GitHubで公開されているYMM4プラグインです。',
+              url: item.html_url,
+              links: [{ name: 'GitHub Repo', url: item.html_url }],
+              isGithub: true,
+              githubUser: item.owner.login,
+              githubRepo: item.name,
+              version: check.latestTag || item.default_branch || 'main',
+              updatedAt: item.updated_at || '',
+              publishedAt: item.created_at || '',
+              isEnabled: true,
+              license: item.license?.spdx_id || item.license?.name || '',
+              tags: itemTopics.length > 0 ? itemTopics : ['ymm4-plugin', 'GitHub', '外部検索'],
+              isExternalSource: true,
+              sourceName: 'GitHub'
+            });
+          }));
         }
       } catch (err) {
         console.warn('[Sync] External GitHub search caught error:', err);
@@ -452,12 +557,12 @@ async function startServer() {
 
         for (const boothUrl of boothUrls) {
           try {
-            const bRes = await fetch(boothUrl, {
+            const bRes = await fetchWithRetry(boothUrl, {
               headers: {
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8'
               }
-            }).catch(() => null);
+            }, { retries: 2, timeoutMs: 12000 });
 
             if (!bRes || !bRes.ok) continue;
             const html = await bRes.text();
@@ -741,23 +846,16 @@ async function startServer() {
       return res.status(400).send('# エラー\n\nリポジトリ情報が不正です。');
     }
 
-    // Sanitize user and repo names for safe disk storage
+    // Sanitize user and repo names for in-memory cache key
     const cleanUser = rawUser.replace(/[^a-zA-Z0-9_\-\.]/g, '');
     const cleanRepo = rawRepo.replace(/[^a-zA-Z0-9_\-\.]/g, '');
-    const fileName = `${cleanUser}__${cleanRepo}.md`;
-    const filePath = path.join(READMES_DIR, fileName);
+    const cacheKey = `${cleanUser}/${cleanRepo}`;
 
-    // 1. If README already saved on server disk, return it immediately! (0 API calls, ultra fast)
-    try {
-      if (fs.existsSync(filePath)) {
-        const cachedText = fs.readFileSync(filePath, 'utf-8');
-        if (cachedText && cachedText.trim().length > 0) {
-          res.setHeader('X-Cache-Status', 'HIT-DISK');
-          return res.type('text/markdown; charset=utf-8').send(cachedText);
-        }
-      }
-    } catch (e) {
-      console.warn(`[README Cache] Failed to read ${fileName}:`, e);
+    // 1. If README already cached in memory, return it immediately
+    const cachedText = readmeCache.get(cacheKey);
+    if (cachedText && cachedText.trim().length > 0) {
+      res.setHeader('X-Cache-Status', 'HIT-MEMORY');
+      return res.type('text/markdown; charset=utf-8').send(cachedText);
     }
 
     // 2. Fetch via raw.githubusercontent.com (NO API rate limit!)
@@ -773,10 +871,10 @@ async function startServer() {
 
     for (const rawUrl of candidateRawUrls) {
       try {
-        const response = await fetch(rawUrl, {
+        const response = await fetchWithRetry(rawUrl, {
           headers: { 'User-Agent': 'YMM4-Plugin-Portal' }
-        });
-        if (response.ok) {
+        }, { retries: 1, timeoutMs: 8000 });
+        if (response && response.ok) {
           const text = await response.text();
           if (text && text.trim().length > 0 && !text.includes('404: Not Found')) {
             foundReadmeText = text;
@@ -791,17 +889,14 @@ async function startServer() {
     // 3. Fallback to GitHub REST API only if raw URLs did not succeed
     if (!foundReadmeText) {
       try {
-        const apiRes = await fetch(`https://api.github.com/repos/${cleanUser}/${cleanRepo}/readme`, {
-          headers: {
-            'User-Agent': 'YMM4-Plugin-Portal',
-            'Accept': 'application/vnd.github+json'
-          }
-        });
-        if (apiRes.ok) {
+        const apiRes = await fetchWithRetry(`https://api.github.com/repos/${cleanUser}/${cleanRepo}/readme`, {
+          headers: buildGithubHeaders()
+        }, { retries: 1, timeoutMs: 8000 });
+        if (apiRes && apiRes.ok) {
           const data = await apiRes.json();
           if (data && data.download_url) {
-            const rawRes = await fetch(data.download_url);
-            if (rawRes.ok) {
+            const rawRes = await fetchWithRetry(data.download_url, {}, { retries: 1, timeoutMs: 8000 });
+            if (rawRes && rawRes.ok) {
               const text = await rawRes.text();
               if (text && text.trim().length > 0) {
                 foundReadmeText = text;
@@ -814,28 +909,29 @@ async function startServer() {
       }
     }
 
-    // 4. Save fetched README to disk for all future visits
+    // 4. Cache fetched README in memory
     if (foundReadmeText) {
-      try {
-        fs.writeFileSync(filePath, foundReadmeText, 'utf-8');
-        console.log(`[README Cache] Successfully saved README for ${cleanUser}/${cleanRepo} to ${fileName}`);
-      } catch (err) {
-        console.warn(`[README Cache] Failed to write ${fileName} to disk:`, err);
-      }
-
-      res.setHeader('X-Cache-Status', 'SAVED-TO-DISK');
+      readmeCache.set(cacheKey, foundReadmeText);
+      res.setHeader('X-Cache-Status', 'SAVED-IN-MEMORY');
       return res.type('text/markdown; charset=utf-8').send(foundReadmeText);
     }
 
     return res.status(404).send('# READMEが見つかりませんでした\n\nこのリポジトリにはREADME.mdが公開されていないか、取得できませんでした。');
   });
 
-  // API Route: Get Plugins Database (Directly from persistent server storage)
+  // API Route: Get Plugins Database (In-memory, auto-syncs on visitor access)
   app.get('/api/ymm4/plugins', async (req, res) => {
     try {
-      // If force query is specified, trigger fresh sync
-      if (req.query.force === 'true') {
-        await syncAndDiffPlugins({ force: true });
+      if (req.query.force === 'true' || pluginsDatabase.plugins.length === 0) {
+        await syncAndDiffPlugins({ force: req.query.force === 'true' });
+      } else {
+        // Trigger background update check when a visitor opens the site (with 2-min cooldown)
+        const lastSyncMs = pluginsDatabase.syncStats?.lastSync
+          ? new Date(pluginsDatabase.syncStats.lastSync).getTime()
+          : 0;
+        if (!isSyncing && Date.now() - lastSyncMs > 2 * 60 * 1000) {
+          syncAndDiffPlugins().catch(err => console.error('[Visitor Sync Error]', err));
+        }
       }
 
       res.json({
@@ -888,14 +984,14 @@ async function startServer() {
       return res.status(400).send('Missing url parameter');
     }
     try {
-      const response = await fetch(targetUrl, {
+      const response = await fetchWithRetry(targetUrl, {
         headers: {
           'User-Agent': 'YMM4-Plugin-Portal-Server',
           'Accept': 'application/octet-stream, */*'
         }
-      });
-      if (!response.ok) {
-        return res.status(response.status).send(`Failed to fetch: ${response.statusText}`);
+      }, { retries: 2, timeoutMs: 20000 });
+      if (!response || !response.ok) {
+        return res.status(response?.status || 502).send(`Failed to fetch: ${response?.statusText || 'Network error'}`);
       }
       const arrayBuffer = await response.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
@@ -940,17 +1036,12 @@ async function startServer() {
     }
 
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
-
-      const response = await fetch(urlParam, {
+      const response = await fetchWithRetry(urlParam, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
           'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8'
-        },
-        signal: controller.signal
-      }).catch(() => null);
-      clearTimeout(timeout);
+        }
+      }, { retries: 2, timeoutMs: 10000 });
 
       if (!response || !response.ok) {
         // If fetch fails but we have stale cache, return stale cache gracefully
@@ -1147,11 +1238,7 @@ async function startServer() {
     try {
       // 1. First priority: manjubox.net API (bypasses GitHub rate limit & includes download counts)
       const url = `https://manjubox.net/api/ymm4plugins/github/detail/${encodeURIComponent(user)}/${encodeURIComponent(repo)}`;
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
-
-      const response = await fetch(url, { signal: controller.signal }).catch(() => null);
-      clearTimeout(timeout);
+      const response = await fetchWithRetry(url, {}, { retries: 2, timeoutMs: 8000 });
 
       if (response && response.ok) {
         const data = await response.json().catch(() => null);
@@ -1204,9 +1291,9 @@ async function startServer() {
 
       // 2. Fallback to GitHub REST API if manjubox didn't have it (e.g. newly added or external repo)
       const ghApiUrl = `https://api.github.com/repos/${user}/${repo}/releases`;
-      const ghRes = await fetch(ghApiUrl, {
-        headers: { 'User-Agent': 'YMM4-Plugin-Portal' }
-      }).catch(() => null);
+      const ghRes = await fetchWithRetry(ghApiUrl, {
+        headers: buildGithubHeaders()
+      }, { retries: 2, timeoutMs: 8000 });
 
       if (ghRes && ghRes.ok) {
         const rawReleases = await ghRes.json().catch(() => null);
