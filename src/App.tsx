@@ -482,7 +482,23 @@ export default function App() {
         }
       }
 
-      // 2. Race/run local Express API and ManjuBox API progressively in parallel
+      // 2. Race/run scheduled static JSON (updated every 15m), local Express API, and live ManjuBox API in parallel
+      const staticPromise = fetchWithTimeout(`./plugins-data.json?t=${Date.now()}`, {}, 6000)
+        .then(async (res) => {
+          const contentType = res.headers.get('content-type');
+          if (res.ok && contentType && contentType.includes('application/json')) {
+            const data = await res.json();
+            if (data && data.success && Array.isArray(data.plugins) && data.plugins.length > 0) {
+              mergeAndSetPlugins(data.plugins, data.timestamp);
+              if (data.ymm4Version && data.ymm4Version !== '不明') {
+                setYmm4Version(data.ymm4Version);
+                try { localStorage.setItem('ymm4_version_cache_v1', data.ymm4Version); } catch {}
+              }
+            }
+          }
+        })
+        .catch(() => {});
+
       const serverPromise = !forceFresh
         ? fetchWithTimeout('/api/ymm4/plugins', {}, 5000)
             .then(async (res) => {
@@ -508,7 +524,7 @@ export default function App() {
         return [] as YMM4Plugin[];
       });
 
-      const [, liveManjuPlugins] = await Promise.all([serverPromise, manjuPromise]);
+      const [, , liveManjuPlugins] = await Promise.all([staticPromise, serverPromise, manjuPromise]);
 
       // 3. Stream external GitHub plugins progressively as each batch passes .ymme/.dll verification
       setIsStreamingMore(true);
