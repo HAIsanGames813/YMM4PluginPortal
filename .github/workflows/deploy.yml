@@ -42,6 +42,7 @@ jobs:
       - name: Build
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_CORS_PROXY_URL: ${{ vars.VITE_CORS_PROXY_URL }}
         run: npm run build
 
       - name: Setup Pages
