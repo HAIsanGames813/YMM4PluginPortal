@@ -304,12 +304,12 @@ export default function App() {
   // YMM4 Latest Version State from RSS
   const [ymm4Version, setYmm4Version] = useState<string>('取得中...');
 
-  useEffect(() => {
-    const fetchYmm4Version = async () => {
-      let resolvedFromCache = false;
-      const VERSION_CACHE_KEY = 'ymm4_version_cache_v1';
+  const loadYmm4Version = async (forceFresh: boolean = false) => {
+    let resolvedFromCache = false;
+    const VERSION_CACHE_KEY = 'ymm4_version_cache_v1';
 
-      // 1. Show cached version from browser localStorage quickly if available
+    // 1. Show cached version from browser localStorage quickly if available
+    if (!forceFresh) {
       try {
         const cachedVer = localStorage.getItem(VERSION_CACHE_KEY);
         if (cachedVer && cachedVer !== '不明') {
@@ -319,54 +319,56 @@ export default function App() {
       } catch {
         // ignore storage error
       }
+    }
 
-      // 2. Try local Express API route if running on Node server
-      try {
-        const res = await fetchWithTimeout('/api/ymm4/latest-version', {}, 4000);
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.success && data.version && data.version !== '不明') {
-            setYmm4Version(data.version);
-            try { localStorage.setItem(VERSION_CACHE_KEY, data.version); } catch {}
-            resolvedFromCache = true;
-          }
+    // 2. Try local Express API route if running on Node server
+    try {
+      const res = await fetchWithTimeout('/api/ymm4/latest-version', {}, 4000);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.success && data.version && data.version !== '不明') {
+          setYmm4Version(data.version);
+          try { localStorage.setItem(VERSION_CACHE_KEY, data.version); } catch {}
+          resolvedFromCache = true;
         }
-      } catch (e) {
-        // Local Express API route unavailable
       }
+    } catch (e) {
+      // Local Express API route unavailable
+    }
 
-      // 3. Always check ManjuBox RSS as highest-priority source when a visitor opens the site
-      try {
-        const res = await fetchViaCorsProxies('https://manjubox.net/rss.xml', {
-          timeoutMs: 12000,
-          skipDirect: true,
-          raceProxies: true,
-          validate: async (r) => {
-            const txt = await r.text();
-            return txt.includes('<rss') || txt.includes('<feed') || txt.includes('<item');
-          }
-        });
-        if (res && res.ok) {
-          const xmlText = await res.text();
-          const match = xmlText.match(/ゆっくりMovieMaker\s+(?:v|ver\.?)?\s*([4-9]\.\d+(?:\.\d+)?(?:\.\d+)?)/i) || xmlText.match(/v?4\.\d+(?:\.\d+)?(?:\.\d+)?/i);
-          if (match) {
-            let ver = match[1] || match[0];
-            if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
-            setYmm4Version(ver);
-            try { localStorage.setItem(VERSION_CACHE_KEY, ver); } catch {}
-            return;
-          }
+    // 3. Always check ManjuBox RSS as highest-priority source when a visitor opens or refreshes the site
+    try {
+      const res = await fetchViaCorsProxies('https://manjubox.net/rss.xml', {
+        timeoutMs: 12000,
+        skipDirect: true,
+        raceProxies: true,
+        validate: async (r) => {
+          const txt = await r.text();
+          return txt.includes('<rss') || txt.includes('<feed') || txt.includes('<item');
         }
-      } catch (e) {
-        // RSS proxy fallback failed
+      });
+      if (res && res.ok) {
+        const xmlText = await res.text();
+        const match = xmlText.match(/ゆっくりMovieMaker\s+(?:v|ver\.?)?\s*([4-9]\.\d+(?:\.\d+)?(?:\.\d+)?)/i) || xmlText.match(/v?4\.\d+(?:\.\d+)?(?:\.\d+)?/i);
+        if (match) {
+          let ver = match[1] || match[0];
+          if (!ver.toLowerCase().startsWith('v')) ver = 'v' + ver;
+          setYmm4Version(ver);
+          try { localStorage.setItem(VERSION_CACHE_KEY, ver); } catch {}
+          return;
+        }
       }
+    } catch (e) {
+      // RSS proxy fallback failed
+    }
 
-      if (!resolvedFromCache) {
-        setYmm4Version('不明');
-      }
-    };
+    if (!resolvedFromCache) {
+      setYmm4Version('不明');
+    }
+  };
 
-    fetchYmm4Version();
+  useEffect(() => {
+    loadYmm4Version(false);
   }, []);
 
   // Selected Plugins for Batch Download
@@ -395,6 +397,10 @@ export default function App() {
     setIsLoading(true);
     setError(null);
     let hasShownAny = false;
+    let needsClearOnFirstMerge = forceFresh;
+    if (forceFresh) {
+      loadYmm4Version(true);
+    }
 
     const isVersionString = (s?: string) => !s || /^v?\d+(\.\d+)*/i.test(String(s).trim()) || /^【?v?\d+/i.test(String(s).trim()) || String(s).toLowerCase().startsWith('release') || s === '無題プラグイン' || s === 'Link';
     const cleanPluginList = (list: YMM4Plugin[]) => list.map(p => {
@@ -426,11 +432,15 @@ export default function App() {
       setIsLoading(false);
       setError(null);
       const effectiveTs = ts || new Date().toISOString();
+      const shouldReset = needsClearOnFirstMerge;
+      needsClearOnFirstMerge = false;
 
       setPlugins((current) => {
         const mergedMap = new Map<string, YMM4Plugin>();
-        for (const p of current) {
-          mergedMap.set(getItemKey(p), p);
+        if (!shouldReset) {
+          for (const p of current) {
+            mergedMap.set(getItemKey(p), p);
+          }
         }
 
         for (const p of cleaned) {
@@ -499,22 +509,24 @@ export default function App() {
         })
         .catch(() => {});
 
-      const serverPromise = !forceFresh
-        ? fetchWithTimeout('/api/ymm4/plugins', {}, 5000)
-            .then(async (res) => {
-              const contentType = res.headers.get('content-type');
-              if (res.ok && contentType && contentType.includes('application/json')) {
-                const data = await res.json();
-                if (data && data.success && Array.isArray(data.plugins) && data.plugins.length > 0) {
-                  mergeAndSetPlugins(data.plugins, data.timestamp);
-                  if (data.ymm4Version && data.ymm4Version !== '不明') {
-                    setYmm4Version(data.ymm4Version);
-                  }
-                }
+      const serverPromise = fetchWithTimeout(
+        forceFresh ? `/api/ymm4/plugins?force=true&t=${Date.now()}` : '/api/ymm4/plugins',
+        {},
+        forceFresh ? 15000 : 5000
+      )
+        .then(async (res) => {
+          const contentType = res.headers.get('content-type');
+          if (res.ok && contentType && contentType.includes('application/json')) {
+            const data = await res.json();
+            if (data && data.success && Array.isArray(data.plugins) && data.plugins.length > 0) {
+              mergeAndSetPlugins(data.plugins, data.timestamp);
+              if (data.ymm4Version && data.ymm4Version !== '不明') {
+                setYmm4Version(data.ymm4Version);
               }
-            })
-            .catch(() => {})
-        : Promise.resolve();
+            }
+          }
+        })
+        .catch(() => {});
 
       // Always prioritize ManjuBox API live check whenever a visitor opens the site
       const manjuPromise = fetchDirectYmm4PluginsProgressive((partialPlugins) => {
