@@ -12,9 +12,15 @@ export async function fetchWithTimeout(
   }
 }
 
+const CUSTOM_PROXY_BASE =
+  (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_CORS_PROXY_URL) || '';
+
 const DEFAULT_CORS_PROXIES = [
-  (url: string) => `https://corsproxy.org/?${encodeURIComponent(url)}`,
-  (url: string) => `https://corsproxy.io/?${encodeURIComponent(url)}`,
+  ...(CUSTOM_PROXY_BASE
+    ? [(url: string) => `${CUSTOM_PROXY_BASE}${encodeURIComponent(url)}`]
+    : []),
+  (url: string) => `https://proxy.corsfix.com/?${url}`,
+  (url: string) => `https://api.cors.lol/?url=${encodeURIComponent(url)}`,
   (url: string) => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
   (url: string) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`
 ];

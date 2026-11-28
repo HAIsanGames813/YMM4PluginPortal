@@ -178,9 +178,14 @@ async function fetchDirectYmm4PluginsProgressive(
   };
 
   const ymlPromise = fetchViaCorsProxies('https://manjubox.net/ymm4plugins.yml', {
-    timeoutMs: 8000,
+    timeoutMs: 12000,
     skipDirect: true,
-    raceProxies: true
+    raceProxies: true,
+    validate: async (res) => {
+      const text = await res.text();
+      const trimmed = text.trim().toLowerCase();
+      return trimmed.length > 0 && !trimmed.startsWith('<!doctype') && !trimmed.startsWith('<html');
+    }
   }).then(async (ymlRes) => {
     if (ymlRes && ymlRes.ok) {
       const text = await ymlRes.text();
@@ -198,9 +203,17 @@ async function fetchDirectYmm4PluginsProgressive(
   });
 
   const ghPromise = fetchViaCorsProxies('https://manjubox.net/api/ymm4plugins/github/list', {
-    timeoutMs: 8000,
+    timeoutMs: 12000,
     skipDirect: true,
-    raceProxies: true
+    raceProxies: true,
+    validate: async (res) => {
+      try {
+        const data = await res.json();
+        return Array.isArray(data);
+      } catch {
+        return false;
+      }
+    }
   }).then(async (ghListRes) => {
     if (ghListRes && ghListRes.ok) {
       try {
@@ -325,9 +338,13 @@ export default function App() {
       // 3. Always check ManjuBox RSS as highest-priority source when a visitor opens the site
       try {
         const res = await fetchViaCorsProxies('https://manjubox.net/rss.xml', {
-          timeoutMs: 7000,
+          timeoutMs: 12000,
           skipDirect: true,
-          raceProxies: true
+          raceProxies: true,
+          validate: async (r) => {
+            const txt = await r.text();
+            return txt.includes('<rss') || txt.includes('<feed') || txt.includes('<item');
+          }
         });
         if (res && res.ok) {
           const xmlText = await res.text();
